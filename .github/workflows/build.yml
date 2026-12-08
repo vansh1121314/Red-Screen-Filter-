@@ -40,8 +40,8 @@ jobs:
                   applicationId = "com.redscreen"
                   minSdk = 26
                   targetSdk = 35
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "1.1"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -100,9 +100,9 @@ jobs:
                   const val ACTION_STOP = "STOP"
                   var isRunning = false
                   var isPaused = false
-                  var kelvin = 1127
-                  var intensity = 56
-                  var screenDim = 0
+                  var kelvin = 1000
+                  var intensity = 70
+                  var screenDim = 35
               }
 
               private lateinit var wm: WindowManager
@@ -147,7 +147,7 @@ jobs:
 
                   val notif = Notification.Builder(this, channelId)
                       .setContentTitle("RedScreen Active")
-                      .setContentText("Tap to adjust filter")
+                      .setContentText("Tap to adjust sleep filter")
                       .setSmallIcon(android.R.drawable.ic_menu_view)
                       .setContentIntent(openIntent)
                       .addAction(Notification.Action.Builder(null as Icon?, "Pause / Resume", toggleIntent).build())
@@ -184,18 +184,43 @@ jobs:
               private fun updateColor() {
                   val view = overlayView ?: return
                   if (isPaused) { view.setBackgroundColor(Color.TRANSPARENT); return }
-                  val t = ((kelvin - 1000f) / 3500f).coerceIn(0f, 1f)
-                  val baseR = 255f
-                  val baseG = 15f + t * 180f
-                  val baseB = t * 110f
+
+                  val k = kelvin.coerceIn(800, 4000)
+                  val baseR: Float
+                  val baseG: Float
+                  val baseB: Float
+
+                  when {
+                      k <= 1200 -> {
+                          val t = (k - 800f) / 400f
+                          baseR = 165f + t * 25f
+                          baseG = t * 18f
+                          baseB = 0f
+                      }
+                      k <= 2200 -> {
+                          val t = (k - 1200f) / 1000f
+                          baseR = 190f + t * 20f
+                          baseG = 18f + t * 77f
+                          baseB = 0f
+                      }
+                      else -> {
+                          val t = (k - 2200f) / 1800f
+                          baseR = 210f + t * 15f
+                          baseG = 95f + t * 65f
+                          baseB = t * 40f
+                      }
+                  }
+
                   val intAlpha = (intensity / 100f).coerceIn(0f, 0.90f)
                   val dimAlpha = (screenDim / 100f).coerceIn(0f, 0.85f)
-                  val finalAlpha = min(0.92f, intAlpha + dimAlpha * (1f - intAlpha))
-                  val dimScale = 1f - dimAlpha
+                  val finalAlpha = min(0.93f, intAlpha + dimAlpha * (1f - intAlpha))
+                  val dimScale = 1f - (dimAlpha * 0.85f)
+
                   val r = (baseR * dimScale).toInt().coerceIn(0, 255)
                   val g = (baseG * dimScale).toInt().coerceIn(0, 255)
                   val b = (baseB * dimScale).toInt().coerceIn(0, 255)
-                  val a = (finalAlpha * 255).toInt().coerceIn(0, 235)
+                  val a = (finalAlpha * 255).toInt().coerceIn(0, 238)
+
                   view.setBackgroundColor(Color.argb(a, r, g, b))
               }
 
@@ -228,27 +253,32 @@ jobs:
           import android.widget.*
 
           class MainActivity : Activity() {
-              private var kelvin = 1127
-              private var intensity = 56
-              private var screenDim = 0
+              private var kelvin = 1000
+              private var intensity = 70
+              private var screenDim = 35
               private lateinit var toggleBtn: Button
+              private lateinit var kelvinSeek: SeekBar
+              private lateinit var intensitySeek: SeekBar
+              private lateinit var dimSeek: SeekBar
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   val prefs = getSharedPreferences("redscreen", MODE_PRIVATE)
-                  kelvin = prefs.getInt("kelvin", 1127)
-                  intensity = prefs.getInt("intensity", 56)
-                  screenDim = prefs.getInt("dim", 0)
+                  kelvin = prefs.getInt("kelvin", 1000).coerceIn(800, 4000)
+                  intensity = prefs.getInt("intensity", 70).coerceIn(0, 90)
+                  screenDim = prefs.getInt("dim", 35).coerceIn(0, 85)
 
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                       requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
                   }
 
-                  val redAccent = Color.parseColor("#B71C1C")
+                  val redAccent = Color.parseColor("#991B1B")
+                  val scroll = ScrollView(this).apply {
+                      setBackgroundColor(Color.parseColor("#F8F9FB"))
+                  }
                   val root = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      setBackgroundColor(Color.parseColor("#F8F9FB"))
-                      setPadding(64, 140, 64, 64)
+                      setPadding(64, 120, 64, 80)
                   }
 
                   root.addView(TextView(this).apply {
@@ -256,16 +286,37 @@ jobs:
                       textSize = 32f
                       setTypeface(null, Typeface.BOLD)
                       setTextColor(Color.parseColor("#1A1A1A"))
-                      setPadding(0, 0, 0, 48)
+                      setPadding(0, 0, 0, 32)
                   })
 
-                  addSlider(root, "Color temperature", 3500, kelvin - 1000, redAccent, { "${it + 1000}K" }) {
-                      kelvin = it + 1000; saveAndSync()
+                  root.addView(TextView(this).apply {
+                      text = "Sleep Presets"
+                      textSize = 14f
+                      setTypeface(null, Typeface.BOLD)
+                      setTextColor(Color.parseColor("#666666"))
+                      setPadding(0, 0, 0, 16)
+                  })
+
+                  val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  row1.addView(presetBtn("Deep Sleep", 1000, 70, 35, redAccent))
+                  row1.addView(presetBtn("Darkroom", 800, 78, 50, Color.parseColor("#5C0A0A")))
+                  root.addView(row1)
+
+                  val row2 = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setPadding(0, 16, 0, 24)
                   }
-                  addSlider(root, "Intensity", 90, intensity, redAccent, { "$it%" }) {
+                  row2.addView(presetBtn("Candlelight", 1700, 60, 20, Color.parseColor("#B45309")))
+                  row2.addView(presetBtn("Soft Night", 2300, 45, 15, Color.parseColor("#92400E")))
+                  root.addView(row2)
+
+                  kelvinSeek = addSlider(root, "Color temperature", 3200, kelvin - 800, redAccent, { "${it + 800}K" }) {
+                      kelvin = it + 800; saveAndSync()
+                  }
+                  intensitySeek = addSlider(root, "Intensity", 90, intensity, redAccent, { "$it%" }) {
                       intensity = it; saveAndSync()
                   }
-                  addSlider(root, "Screen dim", 85, screenDim, redAccent, { "$it%" }) {
+                  dimSeek = addSlider(root, "Screen dim", 85, screenDim, redAccent, { "$it%" }) {
                       screenDim = it; saveAndSync()
                   }
 
@@ -276,21 +327,42 @@ jobs:
                       setPadding(48, 36, 48, 36)
                       layoutParams = LinearLayout.LayoutParams(
                           LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-                      ).apply { topMargin = 80 }
+                      ).apply { topMargin = 64 }
                       setOnClickListener { handleToggle() }
                   }
                   root.addView(toggleBtn)
-                  setContentView(root)
+                  scroll.addView(root)
+                  setContentView(scroll)
                   refreshButton()
+              }
+
+              private fun presetBtn(name: String, k: Int, i: Int, d: Int, color: Int): Button {
+                  return Button(this).apply {
+                      text = name
+                      textSize = 13f
+                      isAllCaps = false
+                      setTextColor(Color.WHITE)
+                      background = GradientDrawable().apply { setColor(color); cornerRadius = 24f }
+                      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                          marginEnd = 16
+                      }
+                      setOnClickListener {
+                          kelvin = k; intensity = i; screenDim = d
+                          kelvinSeek.progress = k - 800
+                          intensitySeek.progress = i
+                          dimSeek.progress = d
+                          saveAndSync()
+                      }
+                  }
               }
 
               private fun addSlider(
                   parent: LinearLayout, title: String, max: Int, initial: Int, accent: Int,
                   label: (Int) -> String, onChange: (Int) -> Unit
-              ) {
+              ): SeekBar {
                   val header = LinearLayout(this).apply {
                       orientation = LinearLayout.HORIZONTAL
-                      setPadding(0, 36, 0, 12)
+                      setPadding(0, 32, 0, 10)
                   }
                   val titleView = TextView(this).apply {
                       text = title; textSize = 18f; setTextColor(Color.parseColor("#222222"))
@@ -316,6 +388,7 @@ jobs:
                       })
                   }
                   parent.addView(seek)
+                  return seek
               }
 
               private fun handleToggle() {
