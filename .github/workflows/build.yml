@@ -1,0 +1,371 @@
+name: Build APK
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate Android project files
+        run: |
+          mkdir -p app/src/main/java/com/redscreen
+
+          cat << 'EOF' > settings.gradle.kts
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "RedScreen"
+          include(":app")
+          EOF
+
+          cat << 'EOF' > build.gradle.kts
+          plugins {
+              id("com.android.application") version "8.7.2" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          EOF
+
+          cat << 'EOF' > app/build.gradle.kts
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.redscreen"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.redscreen"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <application
+                  android:label="RedScreen"
+                  android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".OverlayService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="Screen color filter and dimmer overlay" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/redscreen/OverlayService.kt
+          package com.redscreen
+
+          import android.app.*
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.Icon
+          import android.os.Build
+          import android.os.IBinder
+          import android.view.View
+          import android.view.WindowManager
+          import kotlin.math.min
+
+          class OverlayService : Service() {
+              companion object {
+                  const val ACTION_UPDATE = "UPDATE"
+                  const val ACTION_TOGGLE = "TOGGLE"
+                  const val ACTION_STOP = "STOP"
+                  var isRunning = false
+                  var isPaused = false
+                  var kelvin = 1127
+                  var intensity = 56
+                  var screenDim = 0
+              }
+
+              private lateinit var wm: WindowManager
+              private var overlayView: View? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  startForegroundNotification()
+                  createOverlay()
+                  isRunning = true
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  when (intent?.action) {
+                      ACTION_STOP -> { stopSelf(); return START_NOT_STICKY }
+                      ACTION_TOGGLE -> { isPaused = !isPaused; updateColor() }
+                      else -> {
+                          kelvin = intent?.getIntExtra("kelvin", kelvin) ?: kelvin
+                          intensity = intent?.getIntExtra("intensity", intensity) ?: intensity
+                          screenDim = intent?.getIntExtra("dim", screenDim) ?: screenDim
+                          if (intent?.hasExtra("paused") == true) {
+                              isPaused = intent.getBooleanExtra("paused", false)
+                          }
+                          updateColor()
+                      }
+                  }
+                  return START_STICKY
+              }
+
+              private fun startForegroundNotification() {
+                  val channelId = "redscreen_channel"
+                  val channel = NotificationChannel(channelId, "RedScreen Filter", NotificationManager.IMPORTANCE_LOW)
+                  getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+
+                  val openIntent = PendingIntent.getActivity(
+                      this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val toggleIntent = PendingIntent.getService(
+                      this, 1, Intent(this, OverlayService::class.java).setAction(ACTION_TOGGLE), PendingIntent.FLAG_IMMUTABLE
+                  )
+
+                  val notif = Notification.Builder(this, channelId)
+                      .setContentTitle("RedScreen Active")
+                      .setContentText("Tap to adjust filter")
+                      .setSmallIcon(android.R.drawable.ic_menu_view)
+                      .setContentIntent(openIntent)
+                      .addAction(Notification.Action.Builder(null as Icon?, "Pause / Resume", toggleIntent).build())
+                      .setOngoing(true)
+                      .build()
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                      startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                  } else {
+                      startForeground(1, notif)
+                  }
+              }
+
+              private fun createOverlay() {
+                  val params = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                      params.layoutInDisplayCutoutMode =
+                          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                  }
+                  overlayView = View(this)
+                  wm.addView(overlayView, params)
+                  updateColor()
+              }
+
+              private fun updateColor() {
+                  val view = overlayView ?: return
+                  if (isPaused) { view.setBackgroundColor(Color.TRANSPARENT); return }
+                  val t = ((kelvin - 1000f) / 3500f).coerceIn(0f, 1f)
+                  val baseR = 255f
+                  val baseG = 15f + t * 180f
+                  val baseB = t * 110f
+                  val intAlpha = (intensity / 100f).coerceIn(0f, 0.90f)
+                  val dimAlpha = (screenDim / 100f).coerceIn(0f, 0.85f)
+                  val finalAlpha = min(0.92f, intAlpha + dimAlpha * (1f - intAlpha))
+                  val dimScale = 1f - dimAlpha
+                  val r = (baseR * dimScale).toInt().coerceIn(0, 255)
+                  val g = (baseG * dimScale).toInt().coerceIn(0, 255)
+                  val b = (baseB * dimScale).toInt().coerceIn(0, 255)
+                  val a = (finalAlpha * 255).toInt().coerceIn(0, 235)
+                  view.setBackgroundColor(Color.argb(a, r, g, b))
+              }
+
+              override fun onDestroy() {
+                  overlayView?.let { wm.removeView(it) }
+                  isRunning = false
+                  isPaused = false
+                  super.onDestroy()
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/redscreen/MainActivity.kt
+          package com.redscreen
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.res.ColorStateList
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.*
+
+          class MainActivity : Activity() {
+              private var kelvin = 1127
+              private var intensity = 56
+              private var screenDim = 0
+              private lateinit var toggleBtn: Button
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val prefs = getSharedPreferences("redscreen", MODE_PRIVATE)
+                  kelvin = prefs.getInt("kelvin", 1127)
+                  intensity = prefs.getInt("intensity", 56)
+                  screenDim = prefs.getInt("dim", 0)
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 101)
+                  }
+
+                  val redAccent = Color.parseColor("#B71C1C")
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.parseColor("#F8F9FB"))
+                      setPadding(64, 140, 64, 64)
+                  }
+
+                  root.addView(TextView(this).apply {
+                      text = "RedScreen"
+                      textSize = 32f
+                      setTypeface(null, Typeface.BOLD)
+                      setTextColor(Color.parseColor("#1A1A1A"))
+                      setPadding(0, 0, 0, 48)
+                  })
+
+                  addSlider(root, "Color temperature", 3500, kelvin - 1000, redAccent, { "${it + 1000}K" }) {
+                      kelvin = it + 1000; saveAndSync()
+                  }
+                  addSlider(root, "Intensity", 90, intensity, redAccent, { "$it%" }) {
+                      intensity = it; saveAndSync()
+                  }
+                  addSlider(root, "Screen dim", 85, screenDim, redAccent, { "$it%" }) {
+                      screenDim = it; saveAndSync()
+                  }
+
+                  toggleBtn = Button(this).apply {
+                      textSize = 16f
+                      setTextColor(Color.WHITE)
+                      background = GradientDrawable().apply { setColor(redAccent); cornerRadius = 36f }
+                      setPadding(48, 36, 48, 36)
+                      layoutParams = LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                      ).apply { topMargin = 80 }
+                      setOnClickListener { handleToggle() }
+                  }
+                  root.addView(toggleBtn)
+                  setContentView(root)
+                  refreshButton()
+              }
+
+              private fun addSlider(
+                  parent: LinearLayout, title: String, max: Int, initial: Int, accent: Int,
+                  label: (Int) -> String, onChange: (Int) -> Unit
+              ) {
+                  val header = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      setPadding(0, 36, 0, 12)
+                  }
+                  val titleView = TextView(this).apply {
+                      text = title; textSize = 18f; setTextColor(Color.parseColor("#222222"))
+                      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                  }
+                  val valueView = TextView(this).apply {
+                      text = label(initial); textSize = 15f; setTextColor(Color.parseColor("#555555"))
+                      gravity = Gravity.END
+                  }
+                  header.addView(titleView); header.addView(valueView); parent.addView(header)
+
+                  val seek = SeekBar(this).apply {
+                      this.max = max; progress = initial
+                      progressTintList = ColorStateList.valueOf(accent)
+                      thumbTintList = ColorStateList.valueOf(accent)
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                              valueView.text = label(p)
+                              if (fromUser) onChange(p)
+                          }
+                          override fun onStartTrackingTouch(sb: SeekBar?) {}
+                          override fun onStopTrackingTouch(sb: SeekBar?) {}
+                      })
+                  }
+                  parent.addView(seek)
+              }
+
+              private fun handleToggle() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                      Toast.makeText(this, "Grant 'Display over other apps', then tap Start again", Toast.LENGTH_LONG).show()
+                      return
+                  }
+                  val nextPaused = if (!OverlayService.isRunning) false else !OverlayService.isPaused
+                  saveAndSync(forceStart = true, paused = nextPaused)
+                  toggleBtn.postDelayed({ refreshButton() }, 150)
+              }
+
+              private fun saveAndSync(forceStart: Boolean = false, paused: Boolean? = null) {
+                  getSharedPreferences("redscreen", MODE_PRIVATE).edit()
+                      .putInt("kelvin", kelvin).putInt("intensity", intensity).putInt("dim", screenDim).apply()
+                  if (OverlayService.isRunning || forceStart) {
+                      val intent = Intent(this, OverlayService::class.java).apply {
+                          action = OverlayService.ACTION_UPDATE
+                          putExtra("kelvin", kelvin); putExtra("intensity", intensity); putExtra("dim", screenDim)
+                          if (paused != null) putExtra("paused", paused)
+                      }
+                      startForegroundService(intent)
+                  }
+              }
+
+              private fun refreshButton() {
+                  toggleBtn.text = when {
+                      !OverlayService.isRunning -> "▶  Start Red Filter"
+                      OverlayService.isPaused -> "▶  Resume Filter"
+                      else -> "⏸  Pause Filter"
+                  }
+              }
+
+              override fun onResume() { super.onResume(); refreshButton() }
+          }
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - run: gradle assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RedScreen-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
